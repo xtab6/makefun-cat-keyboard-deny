@@ -1,21 +1,28 @@
 """Deny Everything: The Cat on the Keyboard.
 
-One original picture, drawn programmatically with PIL at 2x and
-downsampled to 1024x1024: an orange cat sitting on a keyboard,
-caught mid-crime, halo crooked, one paw raised in denial and the
-other still planted on the glowing ENTER key while the screen
-behind it glows with the gibberish it just typed (and sent).
-Deterministic, no network, writes only /output/entry.png.
+One original picture, drawn programmatically at 2x and downsampled
+to 1024x1024: an orange cat sitting on a keyboard, caught
+mid-crime, halo crooked, one paw raised in denial and the other
+still planted on the glowing ENTER key while the screen behind it
+glows with the gibberish it just typed (and sent).
+
+Standard library only: a small scanline rasterizer (spans, polygons,
+ellipses, rounded rects, thick lines, alpha blending) plus a PNG
+encoder built on zlib/struct, so it runs in a bare python image
+with no third-party packages. Deterministic, no network, writes
+only /output/entry.png.
 """
 
+import binascii
 import math
-import os
+import struct
+import zlib
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFilter
 
 S = 2                      # supersample factor
 W = H = 1024
+SW = W * S
+SH = H * S
 OUT = (255, 154, 60)       # cat orange
 OUT_D = (232, 116, 32)     # darker orange for stripes/shadow
 CREAM = (255, 240, 214)
@@ -24,19 +31,7 @@ PINK = (255, 138, 158)
 RED = (235, 64, 64)
 
 
-def sc(v):
-    return v * S
-
-
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
-
-
-def pts(points):
-    return [(sc(x), sc(y)) for x, y in points]
-
-
-def smooth(points, closed=True, samples=14):
+def smooth(points, closed=True, samples=8):
     """Catmull-Rom spline through points, for organic shapes."""
     p = list(points)
     if closed:
@@ -62,35 +57,216 @@ def smooth(points, closed=True, samples=14):
 
 
 class Canvas:
-    def __init__(self):
-        self.img = Image.new("RGB", (W * S, H * S), (15, 43, 70))
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+    """RGB pixel buffer at supersampled resolution.
+
+    All public coordinates are in 1024-space; primitives scale by S
+    and fill horizontal spans, using slice assignment for solid
+    colours and per-channel translate tables for alpha blending, so
+    pure Python stays fast enough.
+    """
+
+    def __init__(self, bg=(15, 43, 70)):
+        self.buf = bytearray(bytes(bg) * (SW * SH))
+        self._alpha_tables = {}
+
+    # -- span plumbing -------------------------------------------------
+    def _span(self, y, x0, x1, color):
+        """Fill pixels [x0, x1) on supersampled row y."""
+        if y < 0 or y >= SH:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 > SW:
+            x1 = SW
+        if x1 <= x0:
+            return
+        start = (y * SW + x0) * 3
+        end = (y * SW + x1) * 3
+        if len(color) == 4 and color[3] < 255:
+            a = color[3]
+            if a == 0:
+                return
+            buf = self.buf
+            for ch in range(3):
+                key = (color[ch], a)
+                table = self._alpha_tables.get(key)
+                if table is None:
+                    src, inv = color[ch], 255 - a
+                    table = bytes((src * a + d * inv + 127) // 255
+                                  for d in range(256))
+                    self._alpha_tables[key] = table
+                buf[start + ch:end:3] = bytes(
+                    buf[start + ch:end:3]).translate(table)
+        else:
+            self.buf[start:end] = bytes(color[:3]) * (x1 - x0)
+
+    def _rows(self, y0, y1):
+        """Supersampled row range covering 1024-space [y0, y1]."""
+        return max(0, int(math.floor(y0 * S))), min(SH, int(math.ceil(y1 * S)))
+
+    # -- primitives ----------------------------------------------------
+    def rect(self, x0, y0, x1, y1, fill):
+        xa, xb = int(round(x0 * S)), int(round(x1 * S))
+        ya, yb = self._rows(y0, y1)
+        for y in range(ya, yb):
+            self._span(y, xa, xb, fill)
 
     def ellipse(self, x0, y0, x1, y1, fill, outline=None, width=7):
-        self.d.ellipse(box(x0, y0, x1, y1), fill=fill,
-                       outline=outline, width=int(sc(width)) if outline else 1)
+        if outline:
+            self._ellipse_fill(x0, y0, x1, y1, outline)
+            if fill:
+                self._ellipse_fill(x0 + width, y0 + width,
+                                   x1 - width, y1 - width, fill)
+        elif fill:
+            self._ellipse_fill(x0, y0, x1, y1, fill)
+
+    def _ellipse_fill(self, x0, y0, x1, y1, color):
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        if rx <= 0 or ry <= 0:
+            return
+        ya, yb = self._rows(y0, y1)
+        for y in range(ya, yb):
+            dy = ((y + 0.5) / S - cy) / ry
+            if dy <= -1.0 or dy >= 1.0:
+                continue
+            dx = rx * math.sqrt(1.0 - dy * dy)
+            self._span(y, int(math.ceil((cx - dx) * S - 0.5)),
+                       int(math.ceil((cx + dx) * S - 0.5)), color)
 
     def rrect(self, x0, y0, x1, y1, r, fill, outline=None, width=6):
-        self.d.rounded_rectangle(box(x0, y0, x1, y1), radius=sc(r), fill=fill,
-                                 outline=outline,
-                                 width=int(sc(width)) if outline else 1)
+        if outline:
+            self._rrect_fill(x0, y0, x1, y1, r, outline)
+            if fill:
+                self._rrect_fill(x0 + width, y0 + width, x1 - width,
+                                 y1 - width, max(0.0, r - width), fill)
+        elif fill:
+            self._rrect_fill(x0, y0, x1, y1, r, fill)
+
+    def _rrect_fill(self, x0, y0, x1, y1, r, color):
+        r = min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+        ya, yb = self._rows(y0, y1)
+        for y in range(ya, yb):
+            py = (y + 0.5) / S
+            if py < y0 + r:
+                dy = (y0 + r - py) / r if r > 0 else 0.0
+                inset = r - r * math.sqrt(max(0.0, 1.0 - dy * dy))
+            elif py > y1 - r:
+                dy = (py - (y1 - r)) / r if r > 0 else 0.0
+                inset = r - r * math.sqrt(max(0.0, 1.0 - dy * dy))
+            else:
+                inset = 0.0
+            self._span(y, int(math.ceil((x0 + inset) * S - 0.5)),
+                       int(math.ceil((x1 - inset) * S - 0.5)), color)
 
     def poly(self, points, fill, outline=None, width=7, smooth_it=False):
-        p = smooth(points) if smooth_it else points
-        self.d.polygon(pts(p), fill=fill)
+        p = smooth(points) if smooth_it else list(points)
+        if fill:
+            self._poly_fill(p, fill)
         if outline:
             self.line(p + [p[0]], outline, width)
 
+    def _poly_fill(self, points, color):
+        """Scanline even-odd fill with an active-edge sweep."""
+        pts = [(x * S, y * S) for x, y in points]
+        buckets = {}
+        y_lo, y_hi = SH, -1
+        n = len(pts)
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            if y1 == y2:
+                continue
+            if y1 > y2:
+                x1, y1, x2, y2 = x2, y2, x1, y1
+            row0 = int(math.ceil(y1 - 0.5))
+            row1 = int(math.ceil(y2 - 0.5)) - 1
+            if row1 < 0 or row0 >= SH:
+                continue
+            row0 = max(row0, 0)
+            slope = (x2 - x1) / (y2 - y1)
+            x_at = x1 + (row0 + 0.5 - y1) * slope
+            buckets.setdefault(row0, []).append([x_at, slope, row1])
+            y_lo = min(y_lo, row0)
+            y_hi = max(y_hi, row1)
+        active = []
+        for y in range(y_lo, y_hi + 1):
+            if y in buckets:
+                active.extend(buckets[y])
+            active = [e for e in active if e[2] >= y]
+            if len(active) >= 2:
+                xs = sorted(e[0] for e in active)
+                for i in range(0, len(xs) - 1, 2):
+                    self._span(y, int(math.ceil(xs[i] - 0.5)),
+                               int(math.ceil(xs[i + 1] - 0.5)), color)
+            for e in active:
+                e[0] += e[1]
+
     def line(self, points, fill, width=7, smooth_it=False):
-        p = smooth(points, closed=False) if smooth_it else points
-        self.d.line(pts(p), fill=fill, width=int(sc(width)), joint="curve")
-        r = width / 2
-        for x, y in (p[0], p[-1]):
-            self.ellipse(x - r, y - r, x + r, y + r, fill)
+        p = smooth(points, closed=False, samples=7) if smooth_it \
+            else list(points)
+        half = width / 2.0
+        for (x1, y1), (x2, y2) in zip(p, p[1:]):
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx, ny = -dy / length * half, dx / length * half
+            self._poly_fill([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+                             (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], fill)
+        # round joints/caps; dense spline points need fewer of them
+        step = 4 if (smooth_it and width < 20) else 1
+        for i, (x, y) in enumerate(p):
+            if i % step and i != len(p) - 1:
+                continue
+            self.ellipse(x - half, y - half, x + half, y + half, fill)
 
     def arc(self, x0, y0, x1, y1, start, end, fill, width=7):
-        self.d.arc(box(x0, y0, x1, y1), start, end, fill=fill,
-                   width=int(sc(width)))
+        """Arc in degrees, 0 = 3 o'clock, increasing clockwise
+        (screen coordinates), matching the original drawing."""
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        steps = max(8, int(abs(end - start) / 4))
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.line(pts, fill, width)
+
+
+def rotator(cx, cy, degrees):
+    """Return a point transform rotating about (cx, cy)."""
+    a = math.radians(degrees)
+    ca, sa = math.cos(a), math.sin(a)
+
+    def tf(x, y):
+        dx, dy = x - cx, y - cy
+        return (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
+
+    return tf
+
+
+def rrect_points(x0, y0, x1, y1, r, tf=None):
+    """Perimeter points of a rounded rect, optionally transformed."""
+    pts = []
+    corners = [(x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+               (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)]
+    for cx, cy, start in corners:
+        for i in range(7):
+            a = math.radians(start + i * 15)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    if tf:
+        pts = [tf(x, y) for x, y in pts]
+    return pts
+
+
+def circle_points(cx, cy, rx, ry, tf=None, steps=48):
+    pts = [(cx + rx * math.cos(2 * math.pi * i / steps),
+            cy + ry * math.sin(2 * math.pi * i / steps))
+           for i in range(steps)]
+    if tf:
+        pts = [tf(x, y) for x, y in pts]
+    return pts
 
 
 # --- tiny stroke font (chunky picture-book letters, no font files) ---
@@ -139,15 +315,16 @@ FONT = {
 }
 
 
-def text(c, x, y, s, size, fill, width=None):
-    """Draw uppercase stroke text; size = cap height in px. Returns width."""
+def text(c, x, y, s, size, fill, width=None, tf=None):
+    """Draw uppercase stroke text; size = cap height in px."""
     w = width or max(3.0, size * 0.16)
     cx = x
     for ch in s.upper():
-        glyph = FONT.get(ch, [])
-        for stroke in glyph:
-            c.line([(cx + gx * size, y + gy * size) for gx, gy in stroke],
-                   fill, w, smooth_it=len(stroke) > 2)
+        for stroke in FONT.get(ch, []):
+            pts = [(cx + gx * size, y + gy * size) for gx, gy in stroke]
+            if tf:
+                pts = [tf(px, py) for px, py in pts]
+            c.line(pts, fill, w, smooth_it=len(stroke) > 2)
         cx += size * 0.92
     return cx - x
 
@@ -159,17 +336,18 @@ def text_w(s, size):
 def background(c):
     # vertical gradient, deep indigo to teal, plus a warm spotlight
     top, bot = (23, 52, 92), (10, 34, 54)
-    for i in range(H):
-        t = i / H
+    for y in range(SH):
+        t = y / SH
         col = tuple(int(top[k] + (bot[k] - top[k]) * t) for k in range(3))
-        c.d.line([(0, sc(i)), (sc(W), sc(i))], fill=col, width=S)
-    glow = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse(box(90, -180, 934, 760), fill=(255, 214, 140, 70))
-    glow = glow.filter(ImageFilter.GaussianBlur(sc(90)))
-    c.img.paste(Image.alpha_composite(c.img.convert("RGBA"), glow).convert("RGB"),
-                (0, 0))
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+        c._span(y, 0, SW, col)
+    # soft spotlight: many faint concentric ellipses fake the blur
+    # without visible banding
+    outer = (40, -240, 984, 820)
+    inner = (300, -40, 724, 560)
+    for i in range(12):
+        t = i / 12
+        box = tuple(outer[k] + (inner[k] - outer[k]) * t for k in range(4))
+        c.ellipse(*box, (255, 216, 145, 9))
 
 
 def monitor(c):
@@ -180,40 +358,40 @@ def monitor(c):
     c.rrect(84, 72, 940, 150, 22, (255, 255, 255, 90))
     # window bar
     c.rrect(84, 72, 940, 128, 22, (148, 222, 196))
-    c.d.rectangle(box(84, 106, 940, 128), fill=(148, 222, 196))
+    c.rect(84, 106, 940, 128, (148, 222, 196))
     for i, col in enumerate([(235, 64, 64), (250, 190, 60), (70, 200, 120)]):
         c.ellipse(112 + i * 44, 86, 140 + i * 44, 114, col)
     text(c, 700, 84, "MAIL", 30, (20, 90, 80))
     # gibberish the cat typed, big enough to read at thumbnail size
     rows = [
-        ("ASDFJKL;ASDFJKL;ASDF", (18, 96, 92)),
-        ("QWERTYUIOPZXCVBNMQWE", (18, 96, 92)),
-        ("HJKL;HJKL;ASDFGHJKL;", (18, 96, 92)),
-        ("ZXCVBNMQWERTYUIOPASD", (18, 96, 92)),
-        ("PPPPPPPPPPPPPPPPPPPP", (18, 96, 92)),
+        "ASDFJKL;ASDFJKL;ASDF",
+        "QWERTYUIOPZXCVBNMQWE",
+        "HJKL;HJKL;ASDFGHJKL;",
+        "ZXCVBNMQWERTYUIOPASD",
+        "PPPPPPPPPPPPPPPPPPPP",
     ]
     y = 152
-    for i, (row, col) in enumerate(rows):
+    for i, row in enumerate(rows):
         if i == 2:
             c.rrect(104, y - 8, 920, y + 52, 10, (255, 236, 150))
-        text(c, 116, y, row, 42, col)
+        text(c, 116, y, row, 42, (18, 96, 92))
         y += 76
     # blinking cursor block after the last row
-    c.rrect(116 + text_w(rows[-1][0], 42) + 6, y - 76, 116 + text_w(rows[-1][0], 42) + 38,
-            y - 76 + 44, 4, (18, 96, 92))
+    cx = 116 + text_w(rows[-1], 42) + 6
+    c.rrect(cx, y - 76, cx + 32, y - 76 + 44, 4, (18, 96, 92))
     # (the SENT stamp is drawn last, over the monitor's corner)
 
 
 def tail(c):
     # striped tail curling up the right side, tip flicking
-    path = [(720, 810), (900, 830), (968, 700), (962, 540), (918, 452), (946, 372)]
+    path = [(720, 810), (900, 830), (968, 700), (962, 540), (918, 452),
+            (946, 372)]
     c.line(path, INK, 72, smooth_it=True)
     c.line(path, OUT, 56, smooth_it=True)
+    sp = smooth(path, closed=False)
     for t in (0.18, 0.42, 0.66, 0.88):
-        # sample the spline for stripe placement
-        sp = smooth(path, closed=False)
         x, y = sp[int(t * (len(sp) - 1))]
-        c.line([(x - 26, y - 18), (x + 26, y + 18)], OUT_D, 17)
+        c.line([(x - 19, y - 13), (x + 19, y + 13)], OUT_D, 15)
 
 
 def body(c):
@@ -284,18 +462,12 @@ def head(c):
             x = 512 + side * 128
             c.line([(x, 536 + dy), (x + side * 150, 536 + dy + tilt)],
                    (255, 255, 255), 6)
-    # crooked halo: innocence, slightly slipped
-    halo = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(halo)
-    hd.ellipse(box(372, 118, 652, 196), outline=(255, 205, 60, 255),
-               width=int(sc(17)))
-    halo = halo.rotate(9, center=(sc(512), sc(157)), resample=Image.BICUBIC)
-    glow = halo.filter(ImageFilter.GaussianBlur(sc(10)))
-    base = c.img.convert("RGBA")
-    base.alpha_composite(glow)
-    base.alpha_composite(halo)
-    c.img = base.convert("RGB")
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+    # crooked halo: innocence, slightly slipped. Drawn as a rotated
+    # elliptical ring (thick polyline) with a translucent glow pass.
+    tf = rotator(512, 157, -9)
+    ring = circle_points(512, 157, 140, 39, tf=tf, steps=72)
+    c.line(ring + [ring[0]], (255, 205, 60, 48), 30)
+    c.line(ring + [ring[0]], (255, 205, 60), 17)
     # one guilty sweat drop flying off
     c.poly([(806, 300), (838, 368), (820, 402), (782, 402), (768, 366)],
            (120, 210, 250), INK, 6, smooth_it=True)
@@ -315,7 +487,8 @@ def raised_paw(c):
                    PINK, INK, 4)
     # denial motion arcs
     for r in (104, 140):
-        c.arc(186 - r, 558 - r, 186 + r, 558 + r, 140, 225, (255, 255, 255), 8)
+        c.arc(186 - r, 558 - r, 186 + r, 558 + r, 140, 225,
+              (255, 255, 255), 8)
 
 
 def keyboard(c):
@@ -339,26 +512,17 @@ def keyboard(c):
     # spacebar
     c.rrect(330, 962, 694, 1006, 12, (226, 232, 240), INK, 4)
     # the big red ENTER key, glowing under the planted paw
-    for r, a in ((150, 60), (112, 90)):
+    for r, a in ((150, 32), (112, 48)):
         c.ellipse(806 - r, 884 - r * 0.62, 806 + r, 884 + r * 0.62,
                   (255, 90, 80, a))
     c.rrect(538, 836, 916, 934, 16, RED, INK, 7)
     text(c, 556, 874, "ENTER", 34, (255, 255, 255))
-    # a couple of keys popped off by the crime
-    for (x, y, ch, ang) in ((128, 668, "Q", -18), (896, 640, "P", 22)):
-        key = Image.new("RGBA", (sc(120), sc(120)), (0, 0, 0, 0))
-        kd = ImageDraw.Draw(key)
-        kd.rounded_rectangle(box(14, 14, 106, 106), radius=sc(16),
-                             fill=(226, 232, 240, 255), outline=INK,
-                             width=int(sc(6)))
-        c2 = Canvas.__new__(Canvas)
-        c2.img, c2.d = key, kd
-        text(c2, 42, 36, ch, 52, INK)
-        key = key.rotate(ang, resample=Image.BICUBIC, expand=False)
-        base = c.img.convert("RGBA")
-        base.alpha_composite(key, (int(sc(x - 60)), int(sc(y - 60))))
-        c.img = base.convert("RGB")
-        c.d = ImageDraw.Draw(c.img, "RGBA")
+    # a couple of keys popped off by the crime, tumbling in the air
+    for (x, y, ch, ang) in ((128, 668, "Q", 18), (896, 640, "P", -22)):
+        tf = rotator(x, y, ang)
+        pts = rrect_points(x - 46, y - 46, x + 46, y + 46, 16, tf=tf)
+        c.poly(pts, (226, 232, 240), INK, 6)
+        text(c, x - 18, y - 26, ch, 52, INK, tf=tf)
 
 
 def planted_paw(c):
@@ -386,6 +550,20 @@ def hind_paw(c):
         c.ellipse(308 + dx - 18, 958, 308 + dx + 18, 990, PINK, INK, 4)
 
 
+def sent_stamp(c):
+    """The twist, stamped crooked over the monitor's top-right corner:
+    the gibberish mail has already been sent."""
+    cx, cy = 842, 71
+    tf = rotator(cx, cy, 8)
+    pts = rrect_points(cx - 140, cy - 55, cx + 140, cy + 55, 18, tf=tf)
+    c.poly(pts, (255, 255, 255, 242), RED, 9)
+    badge = circle_points(cx - 93, cy, 27, 27, tf=tf)
+    c.poly(badge, (70, 200, 120), INK, 5)
+    check = [tf(cx - 105, cy + 1), tf(cx - 93, cy + 15), tf(cx - 73, cy - 15)]
+    c.line(check, (255, 255, 255), 9)
+    text(c, cx - 44, cy - 21, "SENT!", 42, RED, tf=tf)
+
+
 def draw():
     c = Canvas()
     background(c)
@@ -400,29 +578,46 @@ def draw():
     hind_paw(c)
     planted_paw(c)
     sent_stamp(c)
-    return c.img.resize((W, H), Image.LANCZOS)
+    return c
 
 
-def sent_stamp(c):
-    """The twist, stamped crooked over the monitor's top-right corner:
-    the gibberish mail has already been sent."""
-    stamp = Image.new("RGBA", (sc(300), sc(130)), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(stamp)
-    sd.rounded_rectangle(box(10, 10, 290, 120), radius=sc(18),
-                         fill=(255, 255, 255, 242), outline=RED,
-                         width=int(sc(9)))
-    sd.ellipse(box(30, 38, 84, 92), fill=(70, 200, 120), outline=INK,
-               width=int(sc(5)))
-    sd.line(pts([(42, 66), (54, 80), (74, 50)]), fill=(255, 255, 255),
-            width=int(sc(9)), joint="curve")
-    holder = Canvas.__new__(Canvas)
-    holder.img, holder.d = stamp, sd
-    text(holder, 98, 44, "SENT!", 42, RED)
-    stamp = stamp.rotate(-8, resample=Image.BICUBIC, expand=False)
-    base = c.img.convert("RGBA")
-    base.alpha_composite(stamp, (int(sc(692)), int(sc(6))))
-    c.img = base.convert("RGB")
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+def downsample(c):
+    """Box-average the 2x buffer down to 1024x1024 RGB bytes."""
+    buf = c.buf
+    out = bytearray(W * H * 3)
+    row = SW * 3
+    for y in range(H):
+        r0 = (2 * y) * row
+        r1 = r0 + row
+        o = y * W * 3
+        for x in range(W):
+            i = r0 + x * 6
+            j = r1 + x * 6
+            out[o] = (buf[i] + buf[i + 3] + buf[j] + buf[j + 3] + 2) >> 2
+            out[o + 1] = (buf[i + 1] + buf[i + 4] + buf[j + 1]
+                          + buf[j + 4] + 2) >> 2
+            out[o + 2] = (buf[i + 2] + buf[i + 5] + buf[j + 2]
+                          + buf[j + 5] + 2) >> 2
+            o += 3
+    return bytes(out)
+
+
+def encode_png(rgb):
+    """Encode 1024x1024 RGB bytes as a PNG (filter 0 rows)."""
+    stride = W * 3
+    raw = bytearray()
+    for y in range(H):
+        raw.append(0)
+        raw += rgb[y * stride:(y + 1) * stride]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
 
 
 def main():
@@ -431,8 +626,8 @@ def main():
     for child in out_dir.iterdir():               # clean contents only
         if child.is_file():
             child.unlink()
-    img = draw()
-    img.save(out_dir / "entry.png", format="PNG", optimize=True)
+    png = encode_png(downsample(draw()))
+    (out_dir / "entry.png").write_bytes(png)
 
 
 if __name__ == "__main__":
